@@ -8,6 +8,7 @@
 //!   3. `searxng`    — Self-hosted SearXNG JSON API (`SEARXNG_URL` or `ZPI_SEARCH_URL`)
 //!   4. `exa`        — Zero-config Exa hosted MCP endpoint (`https://mcp.exa.ai/mcp`, default when no key is set)
 //!   5. `duckduckgo` — Zero-config DuckDuckGo HTML Lite (`ZPI_SEARCH_BACKEND=duckduckgo`)
+//!   6. `keenable`  — Keenable Search JSON API (`ZPI_SEARCH_BACKEND=keenable` with `KEENABLE_API_KEY`)
 const std = @import("std");
 const agent = @import("agent");
 const model = @import("model");
@@ -27,6 +28,7 @@ pub const Backend = enum {
     searxng,
     exa,
     duckduckgo,
+    keenable,
 
     pub fn parse(raw: []const u8) ?Backend {
         if (std.ascii.eqlIgnoreCase(raw, "auto")) return .auto;
@@ -35,11 +37,12 @@ pub const Backend = enum {
         if (std.ascii.eqlIgnoreCase(raw, "searxng")) return .searxng;
         if (std.ascii.eqlIgnoreCase(raw, "exa")) return .exa;
         if (std.ascii.eqlIgnoreCase(raw, "duckduckgo") or std.ascii.eqlIgnoreCase(raw, "ddg")) return .duckduckgo;
+        if (std.ascii.eqlIgnoreCase(raw, "keenable")) return .keenable;
         return null;
     }
 };
 
-pub const ResolvedBackend = enum { brave, tavily, searxng, exa, duckduckgo };
+pub const ResolvedBackend = enum { brave, tavily, searxng, exa, duckduckgo, keenable };
 
 pub const Config = struct {
     backend: Backend = .auto,
@@ -47,6 +50,7 @@ pub const Config = struct {
     tavily_api_key: []const u8 = "",
     searxng_url: []const u8 = "",
     exa_api_key: []const u8 = "",
+    keenable_api_key: []const u8 = "",
     /// Optional base URL override (primarily for custom endpoints or loopback fixtures).
     endpoint_override: []const u8 = "",
     allow_loopback: bool = false,
@@ -62,6 +66,7 @@ pub const Config = struct {
             .tavily_api_key = m.get("TAVILY_API_KEY") orelse (if (backend == .tavily) generic_key else ""),
             .searxng_url = m.get("SEARXNG_URL") orelse (if (backend == .searxng) (m.get("ZPI_SEARCH_URL") orelse "") else ""),
             .exa_api_key = m.get("EXA_API_KEY") orelse (if (backend == .exa) generic_key else ""),
+            .keenable_api_key = m.get("KEENABLE_API_KEY") orelse (if (backend == .keenable) generic_key else ""),
             .endpoint_override = m.get("ZPI_SEARCH_URL") orelse "",
             .allow_loopback = allow_loopback,
         };
@@ -74,6 +79,7 @@ pub const Config = struct {
             .searxng => if (self.searxng_url.len > 0 or self.endpoint_override.len > 0) .searxng else error.MissingSearchEndpoint,
             .exa => .exa,
             .duckduckgo => .duckduckgo,
+            .keenable => if (self.keenable_api_key.len > 0) .keenable else error.MissingSearchApiKey,
             .auto => blk: {
                 if (self.brave_api_key.len > 0) break :blk .brave;
                 if (self.tavily_api_key.len > 0) break :blk .tavily;
@@ -119,6 +125,7 @@ pub fn executeWebSearch(context: ?*anyopaque, ctx: agent.ToolContext, args: std.
         .searxng => try searchSearxng(scratch, ctx, cfg, query, max_results, timeout_sec),
         .exa => try searchExa(scratch, ctx, cfg, query, max_results, timeout_sec),
         .duckduckgo => try searchDuckDuckGo(scratch, ctx, cfg, query, max_results, timeout_sec),
+        .keenable => try searchKeenable(scratch, ctx, cfg, query, max_results, timeout_sec),
     };
 
     var out: std.ArrayList(u8) = .empty;
@@ -357,6 +364,20 @@ fn searchTavily(a: std.mem.Allocator, ctx: agent.ToolContext, cfg: Config, query
         .{ .name = "Content-Type", .value = "application/json" },
     }, payload, timeout_sec, cfg.allow_loopback);
     return parseGenericJsonResults(a, body, max_results, "content");
+}
+
+fn searchKeenable(a: std.mem.Allocator, ctx: agent.ToolContext, cfg: Config, query: []const u8, max_results: usize, timeout_sec: usize) ![]SearchResult {
+    const url = if (cfg.endpoint_override.len > 0) cfg.endpoint_override else "https://api.keenable.ai/v1/search";
+    const payload = try std.json.Stringify.valueAlloc(a, .{
+        .query = query,
+        .max_results = max_results,
+    }, .{});
+    const body = try httpExchange(a, ctx, .POST, url, &.{
+        .{ .name = "Accept", .value = "application/json" },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "X-API-Key", .value = cfg.keenable_api_key },
+    }, payload, timeout_sec, cfg.allow_loopback);
+    return parseGenericJsonResults(a, body, max_results, "snippet");
 }
 
 fn searchSearxng(a: std.mem.Allocator, ctx: agent.ToolContext, cfg: Config, query: []const u8, max_results: usize, timeout_sec: usize) ![]SearchResult {
@@ -926,4 +947,27 @@ test "web_search executes against loopback HTTP fixture and enforces authorize_u
     try std.testing.expect(std.mem.indexOf(u8, exa_res.text, "Search results (exa, 1)") != null);
     try std.testing.expect(std.mem.indexOf(u8, exa_res.text, "Exa Hit") != null);
     try std.testing.expect(std.mem.indexOf(u8, exa_res.text, "https://example.org/exa") != null);
+}
+
+test "web_search keenable is opt-in and leaves the auto default on Exa" {
+    try std.testing.expectEqual(Backend.keenable, Backend.parse("keenable").?);
+    try std.testing.expectEqual(Backend.keenable, Backend.parse("Keenable").?);
+
+    const auto_with_key: Config = .{ .backend = .auto, .keenable_api_key = "keen-test" };
+    try std.testing.expectEqual(ResolvedBackend.exa, try auto_with_key.resolveBackend());
+
+    const missing_key: Config = .{ .backend = .keenable };
+    try std.testing.expectError(error.MissingSearchApiKey, missing_key.resolveBackend());
+
+    const selected: Config = .{ .backend = .keenable, .keenable_api_key = "keen-test", .exa_api_key = "exa" };
+    try std.testing.expectEqual(ResolvedBackend.keenable, try selected.resolveBackend());
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const hits = try parseGenericJsonResults(arena.allocator(),
+        \\{"query":"zig","results":[{"title":"Keenable Zig","url":"https://ziglang.org/learn/","snippet":"Snippet from Keenable"}]}
+    , 5, "snippet");
+    try std.testing.expectEqual(@as(usize, 1), hits.len);
+    try std.testing.expectEqualStrings("Keenable Zig", hits[0].title);
+    try std.testing.expectEqualStrings("Snippet from Keenable", hits[0].snippet);
 }
